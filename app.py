@@ -1,8 +1,7 @@
 import streamlit as st
 import pandas as pd
-import csv
 import re
-from io import StringIO, BytesIO
+from io import StringIO
 from datetime import datetime
 
 # =========================
@@ -40,12 +39,108 @@ COLUMN_SYNONYMS = {
 }
 
 # =========================
+# Step 1: Force-Standardize Every Cell to Excel "General" Format
+# =========================
+def clean_cell_to_general(val):
+    """
+    Converts any Excel-copied cell (Number, Accounting, Currency, Custom, Text)
+    into plain 'General' text before any parser touches it:
+    - Converts non-breaking spaces (\xa0), zero-width spaces, BOM, and tabs/newlines to clean spaces
+    - Strips ASCII control characters
+    - Strips surrounding clipboard quotes Excel adds around formatted numbers (e.g., "1,008.00")
+    - Converts formatted numbers like "1,008.00" or "1008.00" into clean "1008"
+    """
+    if val is None:
+        return ''
+    s = str(val)
+    # Replace unicode non-breaking / zero-width spaces with normal space
+    s = s.replace('\xa0', ' ').replace('\u200b', '').replace('\ufeff', '')
+    # Remove ASCII control characters
+    s = ''.join(ch for ch in s if ord(ch) >= 0x20)
+    s = s.strip()
+
+    # Strip outer quotes Excel adds when copying cells containing commas (e.g., "1,008.00")
+    if len(s) >= 2 and s.startswith('"') and s.endswith('"'):
+        s = s[1:-1].strip()
+
+    # If the cell looks like a formatted number with commas/decimals (e.g. 1,008.00 or 1008.00),
+    # convert it to clean General format (1008) while preserving leading-zero text IDs (e.g. 00123)
+    if re.fullmatch(r'-?[\d,]+\.\d+', s):
+        raw_num = s.replace(',', '')
+        try:
+            f_val = float(raw_num)
+            if f_val.is_integer():
+                return str(int(f_val))
+            return str(f_val)
+        except ValueError:
+            pass
+    elif re.fullmatch(r'-?\d{1,3}(?:,\d{3})+', s):
+        return s.replace(',', '')
+
+    return s
+
+def normalize_qty_general(val):
+    """
+    Extra-strict numeric cleanup specifically for Each Qty:
+    Handles currency symbols, commas, trailing decimals, or accounting parentheses e.g. (5) -> -5.
+    """
+    s = clean_cell_to_general(val)
+    if not s:
+        return ''
+    # Handle accounting negative format "(100)" -> "-100"
+    if s.startswith('(') and s.endswith(')'):
+        s = '-' + s[1:-1]
+    cleaned = re.sub(r'[^\d.-]', '', s)
+    if not cleaned or cleaned in ('-', '.', '-.'):
+        return s
+    try:
+        num = float(cleaned)
+        if num.is_integer():
+            return str(int(num))
+        return str(num)
+    except ValueError:
+        return s
+
+def tsv_to_standardized_general_df(raw_text):
+    """
+    1. Splits pasted lines strictly by newline and tab (never lets quotes swallow rows).
+    2. Standardizes every cell to plain General text immediately.
+    3. Pads or aligns jagged rows to match the header column count.
+    """
+    lines = [line for line in raw_text.splitlines() if line.strip() != '']
+    if not lines:
+        return pd.DataFrame(), b""
+
+    raw_rows = [line.split('\t') for line in lines]
+
+    headers = [clean_cell_to_general(h) for h in raw_rows[0]]
+    num_cols = len(headers)
+
+    standardized_rows = []
+    for row in raw_rows[1:]:
+        cleaned_row = [clean_cell_to_general(cell) for cell in row]
+        if len(cleaned_row) < num_cols:
+            cleaned_row.extend([''] * (num_cols - len(cleaned_row)))
+        elif len(cleaned_row) > num_cols:
+            cleaned_row = cleaned_row[:num_cols]
+        standardized_rows.append(cleaned_row)
+
+    df_general = pd.DataFrame(standardized_rows, columns=headers, dtype=str)
+
+    # Create downloadable General-standardized CSV backup
+    backup_buffer = StringIO()
+    df_general.to_csv(backup_buffer, index=False)
+    backup_bytes = backup_buffer.getvalue().encode('utf-8')
+
+    return df_general, backup_bytes
+
+# =========================
 # Date Parser → MM/DD/YYYY
 # =========================
 def parse_to_mm_dd_yyyy(date_input):
     if pd.isna(date_input) or str(date_input).strip() == '':
         return None
-    date_str = str(date_input).strip()
+    date_str = clean_cell_to_general(date_input)
     if date_str.lower() in ('nan', 'null', 'none', ''):
         return None
 
@@ -92,9 +187,6 @@ def standardize_headers(df):
     df.rename(columns=mapping, inplace=True)
     return df
 
-# =========================
-# Clean Control Characters for ANSI
-# =========================
 def clean_ansi_content(csv_bytes):
     """
     Remove all control characters except CR (0x0D), LF (0x0A), and TAB (0x09).
@@ -106,50 +198,18 @@ def clean_ansi_content(csv_bytes):
     return cleaned
 
 # =========================
-# Convert TSV -> Excel Base -> Clean DataFrame
-# =========================
-def tsv_to_excel_base(raw_text):
-    """
-    1. Parses raw TSV with QUOTE_NONE so stray quotes (e.g. 12") never swallow rows.
-    2. Writes to an in-memory Excel (.xlsx) workbook to normalize cell types/formatting.
-    3. Reads back from Excel as clean strings for the CSV builder.
-    """
-    raw_df = pd.read_csv(
-        StringIO(raw_text),
-        sep='\t',
-        engine='python',
-        dtype=str,
-        keep_default_na=False,
-        na_values=[],
-        quoting=csv.QUOTE_NONE
-    )
-    # Strip any stray outer quotes left by QUOTE_NONE
-    raw_df = raw_df.map(lambda x: x.strip('"') if isinstance(x, str) else x)
-
-    # Pass through Excel buffer
-    excel_buffer = BytesIO()
-    with pd.ExcelWriter(excel_buffer, engine='openpyxl') as writer:
-        raw_df.to_excel(writer, index=False, sheet_name='Normalized_Input')
-    excel_buffer.seek(0)
-
-    # Read back from Excel base as strings
-    df_from_excel = pd.read_excel(
-        excel_buffer,
-        sheet_name='Normalized_Input',
-        dtype=str,
-        keep_default_na=False
-    )
-    return df_from_excel, excel_buffer.getvalue()
-
-# =========================
 # Main Processing Function
 # =========================
 def process_tsv(raw_text):
     try:
-        df, excel_bytes = tsv_to_excel_base(raw_text)
+        df, normalized_backup_bytes = tsv_to_standardized_general_df(raw_text)
     except Exception as e:
-        st.error(f"❌ Failed to parse TSV / convert to Excel base: {e}")
-        return None, None, None, 0
+        st.error(f"❌ Failed to standardize pasted data: {e}")
+        return None, None, None, None, 0
+
+    if df.empty:
+        st.error("❌ No data rows found below the header.")
+        return None, None, None, None, 0
 
     total_input_rows = len(df)
     df = df.replace({'nan': '', 'NaN': '', 'NAN': '', 'null': '', 'None': ''}).fillna('')
@@ -159,7 +219,7 @@ def process_tsv(raw_text):
     missing_required = [col for col in required_cols if col not in df.columns]
     if missing_required:
         st.error(f"❌ Missing required columns after mapping: {missing_required}")
-        return None, None, None, total_input_rows
+        return None, None, None, df, total_input_rows
 
     optional_cols = [
         'Ship To', 'Ship To Name 2', 'Street', 'City', 'state', 'Zip Code',
@@ -170,6 +230,8 @@ def process_tsv(raw_text):
         if col not in df.columns:
             df[col] = ''
 
+    # Apply extra General-format cleanup on quantity & date columns
+    df['Each Qty'] = df['Each Qty'].apply(normalize_qty_general)
     df['Pick Date Clean'] = df['Pick Date'].apply(parse_to_mm_dd_yyyy)
 
     output_rows = []
@@ -204,10 +266,8 @@ def process_tsv(raw_text):
             failed_rows.append((idx + 2, "; ".join(reasons)))
             continue
 
-        # Clean number-formatted strings (e.g., "1,008.00" or "\xa01008.00" -> "1008.00")
-        clean_qty_str = re.sub(r'[^\d.-]', '', qty_str)
         try:
-            qty = int(round(float(clean_qty_str)))
+            qty = int(round(float(qty_str)))
         except (ValueError, TypeError):
             failed_rows.append((idx + 2, f"Each Qty {repr(qty_str)} is not a valid number"))
             continue
@@ -255,9 +315,9 @@ def process_tsv(raw_text):
 
     if not output_rows:
         st.error("❌ No valid rows found.")
-        return None, None, excel_bytes, total_input_rows
+        return None, None, normalized_backup_bytes, df, total_input_rows
 
-    return pd.DataFrame(output_rows), pd.DataFrame(audit_records), excel_bytes, total_input_rows
+    return pd.DataFrame(output_rows), pd.DataFrame(audit_records), normalized_backup_bytes, df, total_input_rows
 
 # =========================
 # Streamlit UI
@@ -265,7 +325,7 @@ def process_tsv(raw_text):
 st.set_page_config(page_title="TSV to ANSI CSV Converter", layout="wide")
 st.title("🚛 TSV to Outbound ANSI CSV Converter")
 st.markdown("""
-Paste your **tab-separated** data below. Data is normalized through an **Excel base** first, verified with **per-PO totals**, and exported as an **ANSI-safe CSV**.
+Paste your **tab-separated** data below. Every cell is automatically **standardized to plain General format** first (stripping Excel Number, Currency, Accounting formatting, quotes, commas, and hidden characters), verified with **per-PO totals**, and exported as an **ANSI-safe CSV**.
 
 **Required columns:** `Client`, `WHSE`, `Reference`, `Pick Date`, `name`, `item`, `qty`, `Customer PO`  
 
@@ -280,7 +340,7 @@ if st.button("✅ Process & Verify Data"):
     if not raw_data.strip():
         st.warning("⚠️ Please paste your data.")
     else:
-        df_out, audit_df, excel_bytes, total_input_rows = process_tsv(raw_data)
+        df_out, audit_df, normalized_backup_bytes, df_standardized, total_input_rows = process_tsv(raw_data)
         if df_out is not None:
             # 1. CSR Protection: Row Count & Per-PO Quantity Verification
             st.subheader("🛡️ CSR Verification Summary")
@@ -303,7 +363,7 @@ if st.button("✅ Process & Verify Data"):
             st.markdown("**Totals per PO (Double-Check Against Source):**")
             st.dataframe(po_summary, use_container_width=True, hide_index=True)
 
-            # 2. Generate ANSI CSV from the Excel-normalized DataFrame
+            # 2. Generate ANSI CSV from the standardized DataFrame
             csv_string = df_out.to_csv(
                 index=False, 
                 header=False, 
@@ -315,7 +375,7 @@ if st.button("✅ Process & Verify Data"):
             csv_bytes = csv_string.encode('cp1252', errors='replace')
             cleaned_csv_bytes = clean_ansi_content(csv_bytes)
 
-            # 3. Download Buttons (Final CSV + Intermediate Excel Base)
+            # 3. Download Buttons
             dl_col1, dl_col2 = st.columns(2)
             with dl_col1:
                 st.download_button(
@@ -327,13 +387,16 @@ if st.button("✅ Process & Verify Data"):
                 )
             with dl_col2:
                 st.download_button(
-                    label="📊 Download Intermediate Excel Base (.xlsx)",
-                    data=excel_bytes,
-                    file_name="normalized_excel_base.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    label="📊 Download General-Standardized Base (.csv)",
+                    data=normalized_backup_bytes,
+                    file_name="standardized_general_base.csv",
+                    mime="text/csv"
                 )
 
             st.caption(f"📄 CSV Output size: {len(cleaned_csv_bytes):,} bytes (ANSI/Windows-1252 encoded with CRLF)")
 
-            if st.checkbox("Show preview of output CSV rows"):
+            with st.expander("🔍 Preview Standardized Input (General Format)"):
+                st.dataframe(df_standardized, use_container_width=True)
+
+            if st.checkbox("Show preview of final output CSV rows"):
                 st.dataframe(df_out, use_container_width=True)
